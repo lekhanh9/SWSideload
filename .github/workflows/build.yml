@@ -1,0 +1,51 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Resolve Swift packages
+        run: xcodebuild -resolvePackageDependencies -project SWSideload.xcodeproj -scheme SWSideload
+
+      - name: Build SWSideload.app (iOS Release)
+        run: |
+          xcodebuild build \
+            -project SWSideload.xcodeproj \
+            -scheme SWSideload \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -derivedDataPath .derived \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          mkdir -p dist/Payload
+          APP_PATH=$(find .derived/Build/Products/Release-iphoneos -maxdepth 2 -name 'SWSideload.app' | head -n 1)
+          test -n "$APP_PATH"
+          cp -R "$APP_PATH" dist/Payload/SWSideload.app
+          cd dist && zip -qry SWSideload-unsigned.ipa Payload
+          rm -rf Payload
+          ls -lh SWSideload-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SWSideload-ipa
+          path: dist/SWSideload-unsigned.ipa

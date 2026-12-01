@@ -1,0 +1,378 @@
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+import SWSign
+
+struct IPAPicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let ipaType = UTType(filenameExtension: "ipa") ?? .data
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [ipaType, .zip, .item], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+        init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first {
+                onPick(url)
+            }
+        }
+    }
+}
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+struct TwoFactorSheet: View {
+    @ObservedObject var manager: SideloadManager
+    let prompt: TwoFactorPromptState
+    @State private var code: String = ""
+
+    var body: some View {
+        NavigationView {
+            Form {
+                switch prompt.request {
+                case .selectDeliveryMethod(_, let phones):
+                    Section(header: Text("Chọn phương thức nhận mã 2FA")) {
+                        Button("Nhận mã qua Thiết bị tin cậy (Trusted Device)") {
+                            manager.submitTwoFactorResponse(.requestTrustedDevice)
+                        }
+                        ForEach(phones) { phone in
+                            Button("Gửi SMS tới \(phone.number)") {
+                                manager.submitTwoFactorResponse(.requestSMS(phoneID: phone.id))
+                            }
+                        }
+                    }
+
+                case .trustedDevice(let error), .sms(_, _, let error), .voice(_, _, let error):
+                    if let error, !error.isEmpty {
+                        Section {
+                            Text(error)
+                                .foregroundColor(.red)
+                        }
+                    }
+                    Section(header: Text("Nhập mã xác minh 6 số")) {
+                        TextField("123456", text: $code)
+                            .keyboardType(.numberPad)
+                            .font(.title2.monospacedDigit())
+                    }
+                    Section {
+                        Button("Xác nhận") {
+                            manager.submitTwoFactorResponse(.verificationCode(code.trimmingCharacters(in: .whitespacesAndNewlines)))
+                        }
+                        .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).count < 6)
+                    }
+                }
+            }
+            .navigationTitle("Xác thực 2 lớp")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Huỷ") {
+                        manager.submitTwoFactorResponse(.cancel)
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ContentView: View {
+    @StateObject private var manager = SideloadManager()
+    @State private var showSignerPicker = false
+    @State private var showQuickInstallPicker = false
+    @State private var shareURL: URL?
+
+    var body: some View {
+        TabView {
+            sideloadTab
+                .tabItem {
+                    Label("Sideload", systemImage: "square.and.arrow.down.on.square")
+                }
+
+            accountTab
+                .tabItem {
+                    Label("Tài khoản", systemImage: "person.crop.circle")
+                }
+
+            toolsTab
+                .tabItem {
+                    Label("Công cụ", systemImage: "wrench.and.screwdriver")
+                }
+        }
+        .sheet(item: $manager.twoFactorPrompt) { prompt in
+            TwoFactorSheet(manager: manager, prompt: prompt)
+        }
+        .sheet(isPresented: $showSignerPicker) {
+            IPAPicker { url in
+                manager.pickIPA(from: url)
+            }
+        }
+        .sheet(isPresented: $showQuickInstallPicker) {
+            IPAPicker { url in
+                Task {
+                    await manager.installIPAWithICLI(url: url)
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { shareURL != nil },
+            set: { if !$0 { shareURL = nil } }
+        )) {
+            if let shareURL {
+                ShareSheet(items: [shareURL])
+            }
+        }
+    }
+
+    // MARK: - Tab 1: Sideload
+
+    private var sideloadTab: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("1. Chọn file IPA")) {
+                    Button {
+                        showSignerPicker = true
+                    } label: {
+                        Label(manager.selectedIPAURL?.lastPathComponent ?? "Chọn file .ipa từ Files...", systemImage: "doc.badge.plus")
+                    }
+
+                    if !manager.inspectedBundleID.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Tên gốc: \(manager.inspectedAppName)")
+                            Text("Bundle ID: \(manager.inspectedBundleID)").font(.caption).foregroundColor(.secondary)
+                            Text("Phiên bản: \(manager.inspectedVersion)").font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                }
+
+                if manager.selectedIPAURL != nil {
+                    Section(header: Text("2. Tuỳ chỉnh trước khi ký")) {
+                        TextField("Tên ứng dụng", text: $manager.customAppName)
+                        TextField("Bundle ID", text: $manager.customBundleID)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+
+                    Section(header: Text("3. Ký & Cài đặt")) {
+                        Button {
+                            Task { await manager.signSelectedIPA(autoInstallWithICLI: true) }
+                        } label: {
+                            HStack {
+                                Label("Ký Apple ID & Cài bằng icli", systemImage: "signature")
+                                Spacer()
+                                if manager.isBusy { ProgressView() }
+                            }
+                        }
+                        .disabled(manager.isBusy || manager.authSession == nil)
+
+                        Button {
+                            Task { await manager.signSelectedIPA(autoInstallWithICLI: false) }
+                        } label: {
+                            Label("Chỉ ký & Xuất file IPA", systemImage: "doc.zipper")
+                        }
+                        .disabled(manager.isBusy || manager.authSession == nil)
+
+                        if manager.authSession == nil {
+                            Text("Chưa đăng nhập Apple ID (vào tab Tài khoản để đăng nhập).")
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                        }
+                    }
+                }
+
+                if let signedURL = manager.signedIPAURL {
+                    Section(header: Text("Kết quả IPA đã ký")) {
+                        Text(signedURL.lastPathComponent).font(.subheadline.bold())
+
+                        Button {
+                            Task { await manager.installIPAWithICLI(url: signedURL) }
+                        } label: {
+                            Label("Cài đặt ngay qua icli (--container)", systemImage: "arrow.down.app")
+                        }
+                        .disabled(manager.isBusy || manager.icliPath == nil)
+
+                        Button {
+                            shareURL = signedURL
+                        } label: {
+                            Label("Chia sẻ / Lưu file IPA đã ký", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                }
+
+                logSection
+            }
+            .navigationTitle("SWSideload")
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    // MARK: - Tab 2: Account
+
+    private var accountTab: some View {
+        NavigationView {
+            Form {
+                if let auth = manager.authSession {
+                    Section(header: Text("Đã đăng nhập")) {
+                        KeyValueRow("Apple ID", value: auth.account.appleID)
+                        KeyValueRow("Tên", value: auth.account.name.isEmpty ? "-" : auth.account.name)
+                        KeyValueRow("DSID", value: auth.session.dsid)
+                        Button("Đồng bộ Team & Cert") {
+                            Task { await manager.refreshAccountResources() }
+                        }
+                        .disabled(manager.isBusy)
+
+                        Button("Đăng xuất", role: .destructive) {
+                            manager.signOut()
+                        }
+                    }
+
+                    Section(header: Text("Team & Chứng chỉ")) {
+                        if !manager.teams.isEmpty {
+                            Picker("Developer Team", selection: $manager.selectedTeamID) {
+                                ForEach(manager.teams) { t in
+                                    Text("\(t.name) (\(t.type.displayName))").tag(t.identifier)
+                                }
+                            }
+                        }
+                        if let cert = manager.activeCertificate {
+                            KeyValueRow("Certificate", value: cert.name)
+                            KeyValueRow("Serial", value: cert.serialNumber)
+                        } else {
+                            Text("Chưa có chứng chỉ Development trong phiên này.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Button("Tạo / Cấp lại chứng chỉ Development") {
+                            Task { await manager.recreateCertificate() }
+                        }
+                        .disabled(manager.isBusy || manager.selectedTeam == nil)
+                    }
+
+                    Section(header: Text("Thiết bị")) {
+                        TextField("Device UDID", text: $manager.deviceUDID)
+                            .font(.caption.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        KeyValueRow("Trạng thái", value: manager.isDeviceRegistered ? "Đã đăng ký" : "Chưa kiểm tra/đăng ký")
+                        Button("Đăng ký thiết bị vào Team") {
+                            Task { await manager.registerCurrentDevice() }
+                        }
+                        .disabled(manager.isBusy || manager.selectedTeam == nil)
+                    }
+                } else {
+                    Section(header: Text("Đăng nhập Apple ID (On-device Anisette)")) {
+                        TextField("Apple ID (Email)", text: $manager.appleID)
+                            .keyboardType(.emailAddress)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("Mật khẩu", text: $manager.password)
+                        Button {
+                            Task { await manager.signIn() }
+                        } label: {
+                            HStack {
+                                Text("Đăng nhập")
+                                Spacer()
+                                if manager.isBusy { ProgressView() }
+                            }
+                        }
+                        .disabled(manager.isBusy)
+                    }
+                }
+
+                logSection
+            }
+            .navigationTitle("Tài khoản Apple")
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    // MARK: - Tab 3: Tools & Anisette Server
+
+    private var toolsTab: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("Cài nhanh IPA qua icli")) {
+                    KeyValueRow("icli binary", value: manager.icliPath ?? "Không tìm thấy")
+                    Button {
+                        showQuickInstallPicker = true
+                    } label: {
+                        Label("Chọn IPA cài thẳng bằng icli (--container)", systemImage: "bolt.fill")
+                    }
+                    .disabled(manager.isBusy || manager.icliPath == nil)
+                    Text("Dùng cho IPA đã ký sẵn hoặc chạy trên máy đã jailbreak (cài vào app container riêng).")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                Section(header: Text("Anisette Local HTTP Server")) {
+                    Toggle("Client-Info Mac (MacBookPro18,1 / macOS 14.5)", isOn: $manager.anisetteUseMacProfile)
+                        .disabled(manager.anisetteServerRunning)
+                    Toggle("Bind LAN (0.0.0.0)", isOn: $manager.anisetteBindAll)
+                        .disabled(manager.anisetteServerRunning)
+                    TextField("Port", text: $manager.anisetteServerPort)
+                        .keyboardType(.numberPad)
+                        .disabled(manager.anisetteServerRunning)
+                    Button(manager.anisetteServerRunning ? "Dừng Anisette Server" : "Bật Anisette Server") {
+                        Task { await manager.toggleAnisetteServer() }
+                    }
+                    .disabled(manager.isBusy)
+                }
+
+                logSection
+            }
+            .navigationTitle("Công cụ")
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private var logSection: some View {
+        Section(header: Text("Nhật ký (\(manager.statusText))")) {
+            if manager.logs.isEmpty {
+                Text("Chưa có log.").font(.caption).foregroundColor(.secondary)
+            } else {
+                ForEach(Array(manager.logs.reversed().enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+}
+
+private struct KeyValueRow: View {
+    let title: String
+    let value: String
+
+    init(_ title: String, value: String) {
+        self.title = title
+        self.value = value
+    }
+
+    var body: some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(value).foregroundColor(.secondary).multilineTextAlignment(.trailing)
+        }
+    }
+}

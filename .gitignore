@@ -1,0 +1,4 @@
+.derived/
+SWSideload.xcodeproj/
+dist/
+.DS_Store
