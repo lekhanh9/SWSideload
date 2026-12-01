@@ -1,0 +1,4 @@
+[submodule "Dependencies/minimuxer"]
+	path = Dependencies/minimuxer
+	url = https://github.com/lekhanh9/minimuxer.git
+	branch = develop
