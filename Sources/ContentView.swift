@@ -217,6 +217,18 @@ struct ContentView: View {
                         TextField("Bundle ID", text: $manager.customBundleID)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                        Button("Random hậu tố Bundle ID (tránh trùng 9401)") {
+                            manager.randomizeBundleID()
+                        }
+                        if !manager.existingAppIDs.isEmpty {
+                            Menu("Chọn App ID sẵn có trên Team (\(manager.existingAppIDs.count))") {
+                                ForEach(manager.existingAppIDs) { item in
+                                    Button("\(item.bundleIdentifier)") {
+                                        manager.customBundleID = item.bundleIdentifier
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     Section(header: Text("3. Ký & Cài đặt")) {

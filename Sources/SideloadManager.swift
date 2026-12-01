@@ -21,6 +21,7 @@ final class SideloadManager: ObservableObject {
     @Published var activeKeyStore: KeyStore?
     @Published var deviceUDID: String = ""
     @Published var isDeviceRegistered: Bool = false
+    @Published var existingAppIDs: [AppID] = []
 
     // 2FA interactive prompt
     @Published var twoFactorPrompt: TwoFactorPromptState?
@@ -350,6 +351,9 @@ final class SideloadManager: ObservableObject {
             try await withFreshPortalSession { _, session in
                 try await self.ensureDevelopmentCertificate(for: team, session: session, forceRecreate: false)
                 try await self.checkAndRegisterDevice(for: team, session: session, registerIfMissing: true)
+                let portalAppIDs = try await DeveloperPortal.shared.fetchAppIDs(for: team, session: session)
+                self.existingAppIDs = portalAppIDs
+                self.log("Đã tải \(portalAppIDs.count) App ID sẵn có trên Team.")
             }
         } catch {
             log("Lỗi đồng bộ tài khoản: \(error.localizedDescription)")
@@ -494,7 +498,17 @@ final class SideloadManager: ObservableObject {
             inspectedVersion = "\(bundle.version) (\(bundle.buildVersion))"
             customAppName = bundle.name
             if let team = selectedTeam {
-                customBundleID = "\(bundle.bundleIdentifier).\(team.identifier.lowercased())"
+                let candidate: String
+                if bundle.bundleIdentifier.lowercased().hasSuffix(".\(team.identifier.lowercased())") {
+                    candidate = bundle.bundleIdentifier
+                } else {
+                    candidate = "\(bundle.bundleIdentifier).\(team.identifier)"
+                }
+                if let existing = existingAppIDs.first(where: { $0.bundleIdentifier.caseInsensitiveCompare(candidate) == .orderedSame }) {
+                    customBundleID = existing.bundleIdentifier
+                } else {
+                    customBundleID = candidate
+                }
             } else {
                 customBundleID = bundle.bundleIdentifier
             }
@@ -502,6 +516,13 @@ final class SideloadManager: ObservableObject {
         } catch {
             log("Lỗi giải nén kiểm tra IPA: \(error.localizedDescription)")
         }
+    }
+
+    func randomizeBundleID() {
+        let base = inspectedBundleID.isEmpty ? "com.lekhanh9.app" : inspectedBundleID
+        let teamSuffix = selectedTeam.map { ".\($0.identifier)" } ?? ""
+        let token = String(UUID().uuidString.prefix(6)).lowercased()
+        customBundleID = "\(base).\(token)\(teamSuffix)"
     }
 
     func signSelectedIPA(autoInstallWithICLI: Bool) async {
@@ -543,38 +564,55 @@ final class SideloadManager: ObservableObject {
                 throw SignerError.invalidApp(cause: "Bundle không hợp lệ")
             }
 
-            let targetBundleID = customBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            var targetBundleID = customBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? origBundle.bundleIdentifier
                 : customBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
             let targetAppName = customAppName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? origBundle.name
                 : customAppName.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            log("2/5 Cập nhật Info.plist -> \(targetBundleID)...")
+            log("2/5 Đồng bộ App ID trên Apple Portal...")
+            let portalAppIDs: [AppID] = try await withFreshPortalSession { _, session in
+                try await DeveloperPortal.shared.fetchAppIDs(for: team, session: session)
+            }
+            self.existingAppIDs = portalAppIDs
+
+            if let matchedMain = portalAppIDs.first(where: { $0.bundleIdentifier.caseInsensitiveCompare(targetBundleID) == .orderedSame }) {
+                targetBundleID = matchedMain.bundleIdentifier
+                self.customBundleID = matchedMain.bundleIdentifier
+            }
+
+            log("3/5 Cập nhật Info.plist -> \(targetBundleID)...")
             try rewriteBundleMetadata(appURL: appURL, origBundleID: origBundle.bundleIdentifier, newBundleID: targetBundleID, newAppName: targetAppName)
             guard let updatedBundle = AppBundle(fileURL: appURL) else {
                 throw SignerError.invalidApp(cause: "Không đọc lại được AppBundle sau khi sửa")
             }
 
-            log("3/5 Đăng ký App ID & tải Provisioning Profile...")
+            log("4/5 Đăng ký App ID & tải Provisioning Profile...")
             let profiles: [ProvisioningProfile] = try await withFreshPortalSession { _, session in
-                let existingAppIDs = try await DeveloperPortal.shared.fetchAppIDs(for: team, session: session)
                 var collected: [ProvisioningProfile] = []
 
                 let bundlesToProvision = [updatedBundle] + Array(updatedBundle.appExtensions).sorted(by: { $0.bundleIdentifier < $1.bundleIdentifier })
                 for item in bundlesToProvision {
                     let appID: AppID
-                    if let matched = existingAppIDs.first(where: { $0.bundleIdentifier == item.bundleIdentifier }) {
+                    if let matched = portalAppIDs.first(where: { $0.bundleIdentifier.caseInsensitiveCompare(item.bundleIdentifier) == .orderedSame }) {
+                        self.log("  = Dùng App ID sẵn có: \(matched.bundleIdentifier)")
                         appID = matched
                     } else {
                         let sanitized = self.sanitizeAppIDName(item.name)
-                        self.log("  + Đăng ký App ID: \(item.bundleIdentifier)")
-                        appID = try await DeveloperPortal.shared.addAppID(
-                            withName: sanitized,
-                            bundleIdentifier: item.bundleIdentifier,
-                            team: team,
-                            session: session
-                        )
+                        self.log("  + Đăng ký App ID mới: \(item.bundleIdentifier)")
+                        do {
+                            appID = try await DeveloperPortal.shared.addAppID(
+                                withName: sanitized,
+                                bundleIdentifier: item.bundleIdentifier,
+                                team: team,
+                                session: session
+                            )
+                        } catch DeveloperPortalError.bundleIdentifierUnavailable(let cause) {
+                            throw DeveloperPortalError.bundleIdentifierUnavailable(
+                                cause: "\(cause) -> Hãy bấm 'Random hậu tố' hoặc chọn App ID sẵn có trên Team."
+                            )
+                        }
                     }
                     let profile = try await DeveloperPortal.shared.downloadProvisioningProfile(
                         for: appID,
@@ -588,11 +626,11 @@ final class SideloadManager: ObservableObject {
                 return collected
             }
 
-            log("4/5 Ký Mach-O, Frameworks & PlugIns bằng GhostCode...")
+            log("5/5 Ký Mach-O, Frameworks & PlugIns bằng GhostCode...")
             let signer = AppBundleSigner(team: team, keyStore: keyStore)
             try await signer.signApp(at: appURL, provisioningProfiles: profiles)
 
-            log("5/5 Đóng gói IPA đã ký...")
+            log("Đang đóng gói IPA đã ký...")
             let safeFileName = targetAppName.replacingOccurrences(of: "/", with: "_")
             let outIPA = Self.signedOutputDir.appendingPathComponent("\(safeFileName)-signed.ipa")
             let zippedURL = try fm.zipAppBundle(at: appURL, to: outIPA)
