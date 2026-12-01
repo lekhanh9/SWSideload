@@ -103,6 +103,16 @@ final class SideloadManager: ObservableObject {
             logs.removeFirst(logs.count - 200)
         }
         statusText = message
+        let logURL = Self.appSupportDir.appendingPathComponent("swsideload.log")
+        if let lineData = (line + "\n").data(using: .utf8) {
+            if fm.fileExists(atPath: logURL.path), let fh = try? FileHandle(forWritingTo: logURL) {
+                _ = try? fh.seekToEnd()
+                try? fh.write(contentsOf: lineData)
+                try? fh.close()
+            } else {
+                try? lineData.write(to: logURL, options: .atomic)
+            }
+        }
     }
 
     private func loadSavedSessionIfAny() {
@@ -113,6 +123,9 @@ final class SideloadManager: ObservableObject {
         self.authSession = saved
         self.appleID = saved.account.appleID
         log("Đã tải session đã lưu cho \(saved.account.appleID).")
+        Task {
+            await self.refreshAccountResources()
+        }
     }
 
     private func saveSession(_ session: AuthSession) {
@@ -264,14 +277,69 @@ final class SideloadManager: ObservableObject {
         twoFactorContinuation = nil
     }
 
+    /// Runs a Developer Portal operation with a freshly generated Anisette OTP and
+    /// automatically renews `com.apple.gs.xcode.auth` via `refreshAuthToken` on HTTP 401 / error 1100.
+    private func withFreshPortalSession<T>(_ operation: (Account, Session) async throws -> T) async throws -> T {
+        guard let currentAuth = authSession else {
+            throw DeveloperPortalError.requiresTwoFactorAuthentication
+        }
+
+        let rawAnisette = try await fetchSWAnisette()
+        let macAnisette = SWSign.AnisetteData(
+            machineID: rawAnisette.machineID,
+            oneTimePassword: rawAnisette.oneTimePassword,
+            localUserID: rawAnisette.localUserID,
+            routingInfo: rawAnisette.routingInfo,
+            deviceID: rawAnisette.deviceID,
+            serialNumber: rawAnisette.serialNumber,
+            clientInfo: currentAuth.session.anisetteData.clientInfo,
+            userAgent: currentAuth.session.anisetteData.userAgent,
+            clientTime: rawAnisette.clientTime,
+            locale: rawAnisette.locale,
+            timeZone: rawAnisette.timeZone
+        )
+
+        var activeSession = currentAuth.session
+        activeSession.anisetteData = macAnisette
+
+        do {
+            let result = try await operation(currentAuth.account, activeSession)
+            let updated = AuthSession(account: currentAuth.account, session: activeSession)
+            self.authSession = updated
+            saveSession(updated)
+            return result
+        } catch {
+            guard DeveloperPortal.isSessionExpiredError(error) else {
+                throw error
+            }
+            log("Session hết hạn (1100), đang làm mới Xcode auth token...")
+            let renewedRaw = try await fetchSWAnisette()
+            let renewed = try await DeveloperPortal.shared.refreshAuthToken(
+                session: activeSession,
+                anisetteData: renewedRaw,
+                verificationHandler: { [weak self] request in
+                    guard let self else { return .cancel }
+                    return await self.requestTwoFactor(request)
+                }
+            )
+            let updatedAuth = AuthSession(account: currentAuth.account, session: renewed)
+            self.authSession = updatedAuth
+            saveSession(updatedAuth)
+            log("Làm mới session thành công, đang thử lại...")
+            return try await operation(updatedAuth.account, renewed)
+        }
+    }
+
     func refreshAccountResources() async {
-        guard let auth = authSession else { return }
+        guard authSession != nil else { return }
         isBusy = true
         defer { isBusy = false }
 
         do {
             log("Đang tải danh sách Developer Team...")
-            let fetchedTeams = try await DeveloperPortal.shared.fetchTeams(for: auth.account, session: auth.session)
+            let fetchedTeams = try await withFreshPortalSession { account, session in
+                try await DeveloperPortal.shared.fetchTeams(for: account, session: session)
+            }
             self.teams = fetchedTeams
             if selectedTeamID.isEmpty || !fetchedTeams.contains(where: { $0.identifier == selectedTeamID }) {
                 selectedTeamID = fetchedTeams.first?.identifier ?? ""
@@ -279,8 +347,10 @@ final class SideloadManager: ObservableObject {
             guard let team = selectedTeam else { return }
             log("Team: \(team.name) (\(team.identifier), \(team.type.displayName))")
 
-            try await ensureDevelopmentCertificate(for: team, session: auth.session, forceRecreate: false)
-            try await checkAndRegisterDevice(for: team, session: auth.session, registerIfMissing: true)
+            try await withFreshPortalSession { _, session in
+                try await self.ensureDevelopmentCertificate(for: team, session: session, forceRecreate: false)
+                try await self.checkAndRegisterDevice(for: team, session: session, registerIfMissing: true)
+            }
         } catch {
             log("Lỗi đồng bộ tài khoản: \(error.localizedDescription)")
         }
@@ -291,11 +361,13 @@ final class SideloadManager: ObservableObject {
     }
 
     func recreateCertificate() async {
-        guard let auth = authSession, let team = selectedTeam else { return }
+        guard authSession != nil, let team = selectedTeam else { return }
         isBusy = true
         defer { isBusy = false }
         do {
-            try await ensureDevelopmentCertificate(for: team, session: auth.session, forceRecreate: true)
+            try await withFreshPortalSession { _, session in
+                try await self.ensureDevelopmentCertificate(for: team, session: session, forceRecreate: true)
+            }
         } catch {
             log("Lỗi tạo chứng chỉ: \(error.localizedDescription)")
         }
@@ -347,11 +419,13 @@ final class SideloadManager: ObservableObject {
     }
 
     func registerCurrentDevice() async {
-        guard let auth = authSession, let team = selectedTeam else { return }
+        guard authSession != nil, let team = selectedTeam else { return }
         isBusy = true
         defer { isBusy = false }
         do {
-            try await checkAndRegisterDevice(for: team, session: auth.session, registerIfMissing: true)
+            try await withFreshPortalSession { _, session in
+                try await self.checkAndRegisterDevice(for: team, session: session, registerIfMissing: true)
+            }
         } catch {
             log("Lỗi đăng ký thiết bị: \(error.localizedDescription)")
         }
@@ -435,7 +509,7 @@ final class SideloadManager: ObservableObject {
             log("Chưa chọn file .ipa.")
             return
         }
-        guard let auth = authSession, let team = selectedTeam else {
+        guard authSession != nil, let team = selectedTeam else {
             log("Vui lòng đăng nhập Apple ID ở tab Tài khoản trước.")
             return
         }
@@ -448,14 +522,18 @@ final class SideloadManager: ObservableObject {
 
         do {
             if activeKeyStore == nil {
-                try await ensureDevelopmentCertificate(for: team, session: auth.session, forceRecreate: false)
+                try await withFreshPortalSession { _, session in
+                    try await self.ensureDevelopmentCertificate(for: team, session: session, forceRecreate: false)
+                }
             }
             guard let keyStore = activeKeyStore else {
                 log("Thiếu chứng chỉ Development.")
                 return
             }
             if !isDeviceRegistered {
-                try await checkAndRegisterDevice(for: team, session: auth.session, registerIfMissing: true)
+                try await withFreshPortalSession { _, session in
+                    try await self.checkAndRegisterDevice(for: team, session: session, registerIfMissing: true)
+                }
             }
 
             try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
@@ -479,32 +557,35 @@ final class SideloadManager: ObservableObject {
             }
 
             log("3/5 Đăng ký App ID & tải Provisioning Profile...")
-            let existingAppIDs = try await DeveloperPortal.shared.fetchAppIDs(for: team, session: auth.session)
-            var profiles: [ProvisioningProfile] = []
+            let profiles: [ProvisioningProfile] = try await withFreshPortalSession { _, session in
+                let existingAppIDs = try await DeveloperPortal.shared.fetchAppIDs(for: team, session: session)
+                var collected: [ProvisioningProfile] = []
 
-            let bundlesToProvision = [updatedBundle] + Array(updatedBundle.appExtensions).sorted(by: { $0.bundleIdentifier < $1.bundleIdentifier })
-            for item in bundlesToProvision {
-                let appID: AppID
-                if let matched = existingAppIDs.first(where: { $0.bundleIdentifier == item.bundleIdentifier }) {
-                    appID = matched
-                } else {
-                    let sanitized = sanitizeAppIDName(item.name)
-                    log("  + Đăng ký App ID: \(item.bundleIdentifier)")
-                    appID = try await DeveloperPortal.shared.addAppID(
-                        withName: sanitized,
-                        bundleIdentifier: item.bundleIdentifier,
+                let bundlesToProvision = [updatedBundle] + Array(updatedBundle.appExtensions).sorted(by: { $0.bundleIdentifier < $1.bundleIdentifier })
+                for item in bundlesToProvision {
+                    let appID: AppID
+                    if let matched = existingAppIDs.first(where: { $0.bundleIdentifier == item.bundleIdentifier }) {
+                        appID = matched
+                    } else {
+                        let sanitized = self.sanitizeAppIDName(item.name)
+                        self.log("  + Đăng ký App ID: \(item.bundleIdentifier)")
+                        appID = try await DeveloperPortal.shared.addAppID(
+                            withName: sanitized,
+                            bundleIdentifier: item.bundleIdentifier,
+                            team: team,
+                            session: session
+                        )
+                    }
+                    let profile = try await DeveloperPortal.shared.downloadProvisioningProfile(
+                        for: appID,
+                        isTeamProfile: true,
+                        deviceType: .iPhone,
                         team: team,
-                        session: auth.session
+                        session: session
                     )
+                    collected.append(profile)
                 }
-                let profile = try await DeveloperPortal.shared.downloadProvisioningProfile(
-                    for: appID,
-                    isTeamProfile: true,
-                    deviceType: .iPhone,
-                    team: team,
-                    session: auth.session
-                )
-                profiles.append(profile)
+                return collected
             }
 
             log("4/5 Ký Mach-O, Frameworks & PlugIns bằng GhostCode...")
