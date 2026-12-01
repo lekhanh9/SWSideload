@@ -12,6 +12,9 @@ packages:
   AnisetteToolkit:
     url: https://github.com/lekhanh9/AnisetteToolkit.git
     branch: master
+  Minimuxer:
+    url: https://github.com/lekhanh9/minimuxer.git
+    branch: develop
 
 targets:
   SWSideload:
@@ -39,3 +42,5 @@ targets:
         product: SWSign
       - package: AnisetteToolkit
         product: AnisetteToolkit
+      - package: Minimuxer
+        product: Minimuxer

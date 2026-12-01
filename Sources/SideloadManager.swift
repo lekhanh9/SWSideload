@@ -40,7 +40,29 @@ final class SideloadManager: ObservableObject {
     @Published var isBusy: Bool = false
     @Published var statusText: String = "Sẵn sàng"
     @Published var logs: [String] = []
-    @Published var icliPath: String?
+
+    // Minimuxer Installer
+    @Published var pairingSummary: MinimuxerInstaller.PairingSummary?
+    @Published var minimuxerMode: MinimuxerConnectionModeOption = MinimuxerConnectionModeOption(
+        rawValue: UserDefaults.standard.string(forKey: "sw_minimuxer_mode") ?? ""
+    ) ?? .localVPN {
+        didSet {
+            UserDefaults.standard.set(minimuxerMode.rawValue, forKey: "sw_minimuxer_mode")
+            syncMinimuxerRuntimeConfig()
+        }
+    }
+    @Published var minimuxerRemoteIP: String = UserDefaults.standard.string(forKey: "sw_minimuxer_remote_ip") ?? "" {
+        didSet {
+            UserDefaults.standard.set(minimuxerRemoteIP, forKey: "sw_minimuxer_remote_ip")
+            syncMinimuxerRuntimeConfig()
+        }
+    }
+    @Published var minimuxerOverridePeerIP: String = UserDefaults.standard.string(forKey: "sw_minimuxer_override_peer_ip") ?? "" {
+        didSet {
+            UserDefaults.standard.set(minimuxerOverridePeerIP, forKey: "sw_minimuxer_override_peer_ip")
+            syncMinimuxerRuntimeConfig()
+        }
+    }
 
     // Local Anisette Server (Tab 3)
     @Published var anisetteServerRunning: Bool = false
@@ -60,10 +82,22 @@ final class SideloadManager: ObservableObject {
     }
 
     init() {
-        self.icliPath = ICLIInstaller.findICLIPath()
+        syncMinimuxerRuntimeConfig()
+        self.pairingSummary = MinimuxerInstaller.loadPairingFile(appSupportDir: Self.appSupportDir)
         let baseStorage = Self.appSupportDir.appendingPathComponent("Anisette", isDirectory: true)
-        self.deviceUDID = ICLIInstaller.detectDeviceUDID(storageDirectory: baseStorage)
+        self.deviceUDID = MinimuxerInstaller.detectDeviceUDID(
+            storageDirectory: baseStorage,
+            appSupportDir: Self.appSupportDir
+        )
         loadSavedSessionIfAny()
+    }
+
+    private func syncMinimuxerRuntimeConfig() {
+        MinimuxerRuntimeConfig.shared.update(
+            mode: minimuxerMode,
+            remoteServerIP: minimuxerRemoteIP,
+            overridePeerIP: minimuxerOverridePeerIP
+        )
     }
 
     private static var appSupportDir: URL {
@@ -525,7 +559,7 @@ final class SideloadManager: ObservableObject {
         customBundleID = "\(base).\(token)\(teamSuffix)"
     }
 
-    func signSelectedIPA(autoInstallWithICLI: Bool) async {
+    func signSelectedIPA(autoInstall: Bool) async {
         guard let ipaURL = selectedIPAURL else {
             log("Chưa chọn file .ipa.")
             return
@@ -637,8 +671,8 @@ final class SideloadManager: ObservableObject {
             self.signedIPAURL = zippedURL
             log("Ký xong: \(zippedURL.lastPathComponent)")
 
-            if autoInstallWithICLI {
-                await installIPAWithICLI(url: zippedURL)
+            if autoInstall {
+                await installIPAWithMinimuxer(url: zippedURL, bundleIDHint: targetBundleID)
             }
         } catch {
             log("Lỗi ký IPA: \(error.localizedDescription)")
@@ -684,15 +718,66 @@ final class SideloadManager: ObservableObject {
         return cleaned.isEmpty ? "SWSideloadApp" : String(cleaned.prefix(40))
     }
 
-    // MARK: - icli Install
+    // MARK: - Minimuxer Pairing & Install
 
-    func installIPAWithICLI(url: URL) async {
+    func refreshPairingStatus() {
+        self.pairingSummary = MinimuxerInstaller.loadPairingFile(appSupportDir: Self.appSupportDir)
+        if let summary = pairingSummary, !summary.udid.isEmpty, summary.udid != "RemotePairing" {
+            self.deviceUDID = summary.udid
+        }
+    }
+
+    func importPairingFile(from url: URL) {
+        do {
+            let summary = try MinimuxerInstaller.importPairingFile(from: url, appSupportDir: Self.appSupportDir)
+            self.pairingSummary = summary
+            if !summary.udid.isEmpty, summary.udid != "RemotePairing" {
+                self.deviceUDID = summary.udid
+            }
+            log("Đã nhập file Pairing (\(summary.protocolDisplayName)): \(summary.udid)")
+        } catch {
+            log("Lỗi nhập file Pairing: \(error.localizedDescription)")
+        }
+    }
+
+    func clearSavedPairingFile() {
+        MinimuxerInstaller.deleteSavedPairingFile(appSupportDir: Self.appSupportDir)
+        self.pairingSummary = MinimuxerInstaller.loadPairingFile(appSupportDir: Self.appSupportDir)
+        log("Đã xoá file Pairing đã lưu trong app.")
+    }
+
+    func testMinimuxerConnection() async {
         isBusy = true
         defer { isBusy = false }
-        log("Đang cài \(url.lastPathComponent) qua icli app install --container...")
+        syncMinimuxerRuntimeConfig()
+        log("Đang kiểm tra kết nối Minimuxer...")
         do {
-            let output = try await ICLIInstaller.install(ipaURL: url, useContainer: true)
-            log("Cài đặt thành công!\n\(output)")
+            let message = try await MinimuxerInstaller.testConnection(
+                appSupportDir: Self.appSupportDir,
+                documentsDir: Self.documentsDir
+            )
+            refreshPairingStatus()
+            log(message)
+        } catch {
+            log("Kiểm tra Minimuxer thất bại: \(error.localizedDescription)")
+        }
+    }
+
+    func installIPAWithMinimuxer(url: URL, bundleIDHint: String? = nil) async {
+        isBusy = true
+        defer { isBusy = false }
+        syncMinimuxerRuntimeConfig()
+        log("Đang chuẩn bị cài \(url.lastPathComponent) qua Minimuxer...")
+        do {
+            let output = try await MinimuxerInstaller.install(
+                ipaURL: url,
+                bundleIDHint: bundleIDHint,
+                appSupportDir: Self.appSupportDir,
+                documentsDir: Self.documentsDir
+            ) { status in
+                self.log(status)
+            }
+            log(output)
         } catch {
             log("Cài đặt thất bại: \(error.localizedDescription)")
         }

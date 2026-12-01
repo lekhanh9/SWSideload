@@ -44,5 +44,12 @@
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>SWSideload cần quyền mạng cục bộ để kết nối qua Minimuxer và LocalDevVPN khi cài đặt IPA.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_remotepairing._tcp</string>
+		<string>_apple-mobdev2._tcp</string>
+	</array>
 </dict>
 </plist>

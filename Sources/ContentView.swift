@@ -3,7 +3,8 @@ import UIKit
 import UniformTypeIdentifiers
 import SWSign
 
-struct IPAPicker: UIViewControllerRepresentable {
+struct DocumentFilePicker: UIViewControllerRepresentable {
+    let contentTypes: [UTType]
     let onPick: (URL) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -11,8 +12,7 @@ struct IPAPicker: UIViewControllerRepresentable {
     }
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let ipaType = UTType(filenameExtension: "ipa") ?? .data
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [ipaType, .zip, .item], asCopy: true)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: true)
         picker.allowsMultipleSelection = false
         picker.delegate = context.coordinator
         return picker
@@ -29,6 +29,16 @@ struct IPAPicker: UIViewControllerRepresentable {
                 onPick(url)
             }
         }
+    }
+}
+
+private extension UTType {
+    static var ipaTypes: [UTType] {
+        [UTType(filenameExtension: "ipa"), .zip, .item].compactMap { $0 }
+    }
+
+    static var pairingTypes: [UTType] {
+        [UTType(filenameExtension: "mobiledevicepairing"), .propertyList, .xml, .data, .item].compactMap { $0 }
     }
 }
 
@@ -146,6 +156,7 @@ struct ContentView: View {
     @StateObject private var manager = SideloadManager()
     @State private var showSignerPicker = false
     @State private var showQuickInstallPicker = false
+    @State private var showPairingPicker = false
     @State private var shareURL: URL?
 
     var body: some View {
@@ -169,15 +180,20 @@ struct ContentView: View {
             TwoFactorSheet(manager: manager, prompt: prompt)
         }
         .sheet(isPresented: $showSignerPicker) {
-            IPAPicker { url in
+            DocumentFilePicker(contentTypes: UTType.ipaTypes) { url in
                 manager.pickIPA(from: url)
             }
         }
         .sheet(isPresented: $showQuickInstallPicker) {
-            IPAPicker { url in
+            DocumentFilePicker(contentTypes: UTType.ipaTypes) { url in
                 Task {
-                    await manager.installIPAWithICLI(url: url)
+                    await manager.installIPAWithMinimuxer(url: url)
                 }
+            }
+        }
+        .sheet(isPresented: $showPairingPicker) {
+            DocumentFilePicker(contentTypes: UTType.pairingTypes) { url in
+                manager.importPairingFile(from: url)
             }
         }
         .sheet(isPresented: Binding(
@@ -233,18 +249,18 @@ struct ContentView: View {
 
                     Section(header: Text("3. Ký & Cài đặt")) {
                         Button {
-                            Task { await manager.signSelectedIPA(autoInstallWithICLI: true) }
+                            Task { await manager.signSelectedIPA(autoInstall: true) }
                         } label: {
                             HStack {
-                                Label("Ký Apple ID & Cài bằng icli", systemImage: "signature")
+                                Label("Ký Apple ID & Cài bằng Minimuxer", systemImage: "signature")
                                 Spacer()
                                 if manager.isBusy { ProgressView() }
                             }
                         }
-                        .disabled(manager.isBusy || manager.authSession == nil)
+                        .disabled(manager.isBusy || manager.authSession == nil || manager.pairingSummary == nil)
 
                         Button {
-                            Task { await manager.signSelectedIPA(autoInstallWithICLI: false) }
+                            Task { await manager.signSelectedIPA(autoInstall: false) }
                         } label: {
                             Label("Chỉ ký & Xuất file IPA", systemImage: "doc.zipper")
                         }
@@ -252,6 +268,11 @@ struct ContentView: View {
 
                         if manager.authSession == nil {
                             Text("Chưa đăng nhập Apple ID (vào tab Tài khoản để đăng nhập).")
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                        }
+                        if manager.pairingSummary == nil {
+                            Text("Chưa có file Pairing (.mobiledevicepairing) — vào tab Công cụ để chọn file pairing.")
                                 .font(.caption)
                                 .foregroundColor(.orange)
                         }
@@ -263,11 +284,11 @@ struct ContentView: View {
                         Text(signedURL.lastPathComponent).font(.subheadline.bold())
 
                         Button {
-                            Task { await manager.installIPAWithICLI(url: signedURL) }
+                            Task { await manager.installIPAWithMinimuxer(url: signedURL, bundleIDHint: manager.customBundleID) }
                         } label: {
-                            Label("Cài đặt ngay qua icli (--container)", systemImage: "arrow.down.app")
+                            Label("Cài đặt ngay qua Minimuxer", systemImage: "arrow.down.app")
                         }
-                        .disabled(manager.isBusy || manager.icliPath == nil)
+                        .disabled(manager.isBusy || manager.pairingSummary == nil)
 
                         Button {
                             shareURL = signedURL
@@ -369,15 +390,63 @@ struct ContentView: View {
     private var toolsTab: some View {
         NavigationView {
             Form {
-                Section(header: Text("Cài nhanh IPA qua icli")) {
-                    KeyValueRow("icli binary", value: manager.icliPath ?? "Không tìm thấy")
+                Section(header: Text("Cài đặt IPA qua Minimuxer")) {
+                    if let summary = manager.pairingSummary {
+                        KeyValueRow("File Pairing", value: "\(summary.protocolDisplayName) · \(summary.sourceDescription)")
+                        if !summary.udid.isEmpty {
+                            KeyValueRow("UDID Pairing", value: summary.udid)
+                        }
+                    } else {
+                        KeyValueRow("File Pairing", value: "Chưa có")
+                    }
+
+                    Button {
+                        showPairingPicker = true
+                    } label: {
+                        Label("Chọn file Pairing (.mobiledevicepairing)", systemImage: "doc.badge.gearshape")
+                    }
+                    .disabled(manager.isBusy)
+
+                    Picker("Chế độ kết nối", selection: $manager.minimuxerMode) {
+                        ForEach(MinimuxerConnectionModeOption.allCases) { option in
+                            Text(option.displayName).tag(option)
+                        }
+                    }
+
+                    if manager.minimuxerMode == .remoteServer {
+                        TextField("IP thiết bị / Server (vd: 10.7.0.1)", text: $manager.minimuxerRemoteIP)
+                            .keyboardType(.numbersAndPunctuation)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } else {
+                        TextField("Override Peer IP (để trống = tự tìm utun VPN)", text: $manager.minimuxerOverridePeerIP)
+                            .keyboardType(.numbersAndPunctuation)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+
+                    Button {
+                        Task { await manager.testMinimuxerConnection() }
+                    } label: {
+                        Label("Kiểm tra kết nối Minimuxer", systemImage: "checkmark.shield")
+                    }
+                    .disabled(manager.isBusy || manager.pairingSummary == nil)
+
                     Button {
                         showQuickInstallPicker = true
                     } label: {
-                        Label("Chọn IPA cài thẳng bằng icli (--container)", systemImage: "bolt.fill")
+                        Label("Chọn IPA cài thẳng bằng Minimuxer", systemImage: "bolt.fill")
                     }
-                    .disabled(manager.isBusy || manager.icliPath == nil)
-                    Text("Dùng cho IPA đã ký sẵn hoặc chạy trên máy đã jailbreak (cài vào app container riêng).")
+                    .disabled(manager.isBusy || manager.pairingSummary == nil)
+
+                    if manager.pairingSummary?.isSavedInApp == true {
+                        Button("Xoá file Pairing đã lưu", role: .destructive) {
+                            manager.clearSavedPairingFile()
+                        }
+                        .disabled(manager.isBusy)
+                    }
+
+                    Text("Dùng Minimuxer + file pairing (.mobiledevicepairing) và LocalDevVPN / SideStore VPN để cài IPA qua AFC + installation_proxy mà không cần root.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
