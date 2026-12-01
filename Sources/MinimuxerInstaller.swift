@@ -103,22 +103,29 @@ final class MinimuxerRuntimeConfig: @unchecked Sendable {
 }
 
 struct MinimuxerInstaller: Sendable {
+    enum PairingKind: String, Sendable, Equatable {
+        case lockdown
+        case rppairing
+
+        var displayName: String {
+            switch self {
+            case .lockdown:
+                return "Lockdown"
+            case .rppairing:
+                return "RemotePairing"
+            }
+        }
+    }
+
     struct PairingSummary: Sendable, Equatable {
-        let protocolType: PairingProtocol
+        let protocolType: PairingKind
         let udid: String
         let sourceDescription: String
         let rawContent: String
         let isSavedInApp: Bool
 
         var protocolDisplayName: String {
-            switch protocolType {
-            case .lockdown:
-                return "Lockdown"
-            case .rppairing:
-                return "RemotePairing"
-            case .unknown:
-                return "Không xác định"
-            }
+            protocolType.displayName
         }
     }
 
@@ -155,7 +162,7 @@ struct MinimuxerInstaller: Sendable {
         return AnisetteDeviceIdentity.current(storageDirectory: storageDirectory).deviceID
     }
 
-    static func parsePairingInfo(from content: String) throws -> (protocolType: PairingProtocol, udid: String) {
+    static func parsePairingInfo(from content: String) throws -> (protocolType: PairingKind, udid: String) {
         guard let data = content.data(using: .utf8) ?? content.data(using: .isoLatin1),
               let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
             throw MinimuxerInstallerError.invalidPairingFile("Không đọc được plist.")
