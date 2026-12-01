@@ -131,11 +131,26 @@ final class SideloadManager: ObservableObject {
         let bins = base.appendingPathComponent("bins", isDirectory: true)
         try? fm.createDirectory(at: bins, withIntermediateDirectories: true)
 
+        // Match SideSign AnisetteDataManager: provision CoreADI (`adid`) with native iOS ClientInfo/UserAgent
+        // and persist a 36-char UUID + Base64(UUID) localUserID to avoid GrandSlam -22410 in Phase 1 and Phase 2.
+        let uuidFile = base.appendingPathComponent("uuid_device_id.txt")
+        let uuidDeviceID: String = {
+            if let existing = try? String(contentsOf: uuidFile, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !existing.isEmpty {
+                return existing
+            }
+            let generated = UUID().uuidString.uppercased()
+            try? generated.write(to: uuidFile, atomically: true, encoding: .utf8)
+            return generated
+        }()
+        let localUserID = Data(uuidDeviceID.utf8).base64EncodedString()
+
         let config = AnisetteClientConfig(
             binariesDirectory: bins,
             storageDirectory: base,
-            clientInfo: Self.macClientInfo,
-            userAgent: Self.macUserAgent
+            deviceID: uuidDeviceID,
+            localUserID: localUserID
         )
         let client = AnisetteToolkit.AnisetteClient(config: config)
 
