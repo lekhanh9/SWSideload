@@ -56,21 +56,29 @@ struct TwoFactorSheet: View {
                         Button("Nhận mã qua Thiết bị tin cậy (Trusted Device)") {
                             manager.submitTwoFactorResponse(.requestTrustedDevice)
                         }
-                        ForEach(phones) { phone in
-                            Button("Gửi SMS tới \(phone.number)") {
-                                manager.submitTwoFactorResponse(.requestSMS(phoneID: phone.id))
+                        if phones.isEmpty {
+                            Button("Gửi mã qua SMS (SĐT mặc định)") {
+                                manager.submitTwoFactorResponse(.requestSMS(phoneID: "1"))
+                            }
+                        } else {
+                            ForEach(phones) { phone in
+                                Button("Gửi SMS tới \(phone.number)") {
+                                    manager.submitTwoFactorResponse(.requestSMS(phoneID: phone.id))
+                                }
                             }
                         }
                     }
 
-                case .trustedDevice(let error), .sms(_, _, let error), .voice(_, _, let error):
+                case .trustedDevice(let error):
                     if let error, !error.isEmpty {
                         Section {
-                            Text(error)
-                                .foregroundColor(.red)
+                            Text(error).foregroundColor(.red)
                         }
                     }
-                    Section(header: Text("Nhập mã xác minh 6 số")) {
+                    Section(
+                        header: Text("Nhập mã xác minh 6 số"),
+                        footer: Text("Nếu không thấy thông báo popup 6 số trên máy, hãy bấm gửi lại hoặc chuyển sang nhận mã qua SMS.")
+                    ) {
                         TextField("123456", text: $code)
                             .keyboardType(.numberPad)
                             .font(.title2.monospacedDigit())
@@ -80,6 +88,45 @@ struct TwoFactorSheet: View {
                             manager.submitTwoFactorResponse(.verificationCode(code.trimmingCharacters(in: .whitespacesAndNewlines)))
                         }
                         .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).count < 6)
+                    }
+                    Section(header: Text("Chưa nhận được mã?")) {
+                        Button("Gửi lại mã về Thiết bị tin cậy") {
+                            manager.submitTwoFactorResponse(.requestTrustedDevice)
+                        }
+                        Button("Gửi mã qua SMS (SĐT mặc định)") {
+                            manager.submitTwoFactorResponse(.requestSMS(phoneID: "1"))
+                        }
+                    }
+
+                case .sms(let phones, let activeID, let error), .voice(let phones, let activeID, let error):
+                    if let error, !error.isEmpty {
+                        Section {
+                            Text(error).foregroundColor(.red)
+                        }
+                    }
+                    Section(header: Text("Nhập mã xác minh 6 số (SMS/Thoại)")) {
+                        TextField("123456", text: $code)
+                            .keyboardType(.numberPad)
+                            .font(.title2.monospacedDigit())
+                    }
+                    Section {
+                        Button("Xác nhận") {
+                            manager.submitTwoFactorResponse(.verificationCode(code.trimmingCharacters(in: .whitespacesAndNewlines)))
+                        }
+                        .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).count < 6)
+                    }
+                    Section(header: Text("Thử lại phương thức khác")) {
+                        Button("Gửi lại SMS (ID: \(activeID))") {
+                            manager.submitTwoFactorResponse(.requestSMS(phoneID: activeID))
+                        }
+                        ForEach(phones.filter { $0.id != activeID }) { phone in
+                            Button("Gửi SMS tới \(phone.number)") {
+                                manager.submitTwoFactorResponse(.requestSMS(phoneID: phone.id))
+                            }
+                        }
+                        Button("Gửi qua Thiết bị tin cậy") {
+                            manager.submitTwoFactorResponse(.requestTrustedDevice)
+                        }
                     }
                 }
             }

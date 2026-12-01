@@ -131,7 +131,12 @@ final class SideloadManager: ObservableObject {
         let bins = base.appendingPathComponent("bins", isDirectory: true)
         try? fm.createDirectory(at: bins, withIntermediateDirectories: true)
 
-        let config = AnisetteClientConfig(binariesDirectory: bins, storageDirectory: base)
+        let config = AnisetteClientConfig(
+            binariesDirectory: bins,
+            storageDirectory: base,
+            clientInfo: Self.macClientInfo,
+            userAgent: Self.macUserAgent
+        )
         let client = AnisetteToolkit.AnisetteClient(config: config)
 
         let ready = AnisetteBinaryManager.areBinariesReady(in: bins)
@@ -210,13 +215,35 @@ final class SideloadManager: ObservableObject {
     }
 
     private func requestTwoFactor(_ request: TwoFactorRequest) async -> TwoFactorResponse {
-        await withCheckedContinuation { continuation in
+        switch request {
+        case .selectDeliveryMethod(let mode, let phones):
+            log("2FA yêu cầu chọn phương thức (gợi ý: \(mode.rawValue), SĐT: \(phones.count))")
+        case .trustedDevice(let err):
+            log("2FA Trusted Device\(err.map { ": \($0)" } ?? " (đang chờ mã 6 số)")")
+        case .sms(let phones, let activeID, let err):
+            log("2FA SMS (\(activeID), \(phones.count) SĐT)\(err.map { ": \($0)" } ?? "")")
+        case .voice(_, let activeID, let err):
+            log("2FA Voice (\(activeID))\(err.map { ": \($0)" } ?? "")")
+        }
+        return await withCheckedContinuation { continuation in
             self.twoFactorContinuation = continuation
             self.twoFactorPrompt = TwoFactorPromptState(request: request)
         }
     }
 
     func submitTwoFactorResponse(_ response: TwoFactorResponse) {
+        switch response {
+        case .requestTrustedDevice:
+            log("Đang gửi yêu cầu mã tới Thiết bị tin cậy...")
+        case .requestSMS(let phoneID):
+            log("Đang gửi yêu cầu mã SMS (phoneID: \(phoneID))...")
+        case .requestVoice(let phoneID):
+            log("Đang gửi yêu cầu cuộc gọi thoại (phoneID: \(phoneID))...")
+        case .verificationCode:
+            log("Đang xác minh mã 2FA...")
+        case .cancel:
+            log("Người dùng huỷ xác thực 2FA.")
+        }
         twoFactorPrompt = nil
         twoFactorContinuation?.resume(returning: response)
         twoFactorContinuation = nil
